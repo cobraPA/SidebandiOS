@@ -1,3 +1,5 @@
+This project have stopped because of the License situation. More details in here: https://github.com/markqvist/Reticulum/discussions/307#discussioncomment-15048821
+
 Sideband <img align="right" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg"/>
 =========
 
