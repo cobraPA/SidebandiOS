@@ -330,6 +330,7 @@ class SidebandApp(MDApp):
         self.title = "Sideband"
         self.app_state = SidebandApp.STARTING
         self.android_service = None
+        self.ios_bg_manager = None
         self.app_dir = plyer.storagepath.get_application_dir()
         self.shaders_disabled = __disable_shaders__
         self.keyboard_enabled = False
@@ -458,6 +459,15 @@ class SidebandApp(MDApp):
             mActivity = autoclass('org.kivy.android.PythonActivity').mActivity
             argument = self.app_dir
             self.android_service.start(mActivity, argument)
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            RNS.log("Running on iOS, initializing background task support")
+            try:
+                from ios_background import IOSBackgroundManager
+                self.ios_bg_manager = IOSBackgroundManager(self.sideband)
+                self.ios_bg_manager.register_tasks()
+            except Exception as e:
+                RNS.log("Could not initialize iOS background tasks: "+str(e), RNS.LOG_ERROR)
+                self.ios_bg_manager = None
 
     def start_final(self):
         # Start local core instance
@@ -486,6 +496,13 @@ class SidebandApp(MDApp):
             Clock.schedule_once(fp, 5)
         else:
             self.open_conversations()
+
+        if hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            if hasattr(self, "ios_bg_manager") and self.ios_bg_manager is not None:
+                self.ios_bg_manager.schedule_sync()
+                self.ios_bg_manager.schedule_refresh()
+                if self.sideband.first_run:
+                    self.ios_bg_manager.request_notification_permission()
 
         if RNS.vendor.platformutils.is_android():
             if self.sideband.getstate("android.power_restricted", allow_cache=False):
@@ -765,6 +782,11 @@ class SidebandApp(MDApp):
             self.sideband.setstate("app.foreground", False)
             self.app_state = SidebandApp.PAUSED
             self.sideband.should_persist_data()
+
+            # Schedule background sync when app is backgrounded on iOS
+            if hasattr(self, "ios_bg_manager") and self.ios_bg_manager is not None:
+                self.ios_bg_manager.schedule_sync(earliest_begin=60)
+                self.ios_bg_manager.schedule_refresh(earliest_begin=60)
             if self.conversations_view != None:
                 self.conversations_view.ids.conversations_scrollview.effect_cls = ScrollEffect
                 self.conversations_view.ids.conversations_scrollview.scroll = 1

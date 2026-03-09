@@ -219,6 +219,16 @@ class SidebandCore():
             self.cache_dir = self.app_dir+"/cache"
             self.rns_configdir = self.app_dir+"/app_storage/reticulum"
             self.asset_dir     = self.app_dir+"/app/assets"
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            # On iOS the app sandbox home (~/) is the container root.
+            # plyer.storagepath.get_home_dir() returns it (possibly with
+            # a file:// prefix which was already stripped above).
+            # We keep config under Documents/ so iOS backs it up.
+            docs_dir = os.path.join(os.path.expanduser("~"), "Documents")
+            self.app_dir       = os.path.join(docs_dir, "sideband")
+            self.cache_dir     = os.path.join(os.path.expanduser("~"), "Library", "Caches", "sideband")
+            self.rns_configdir = os.path.join(self.app_dir, "app_storage", "reticulum")
+            self.asset_dir     = core_path.replace("/sideband/core.py", "/assets")
         elif RNS.vendor.platformutils.is_darwin():
             self.asset_dir     = core_path.replace("/sideband/core.py", "/assets")
         elif RNS.vendor.platformutils.get_platform() == "linux":
@@ -352,7 +362,27 @@ class SidebandCore():
 
             except Exception as e:
                 RNS.log("Error while configuring Reticulum instance: "+str(e), RNS.LOG_ERROR)
-        
+
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            try:
+                if not os.path.isdir(self.rns_configdir):
+                    os.makedirs(self.rns_configdir)
+
+                RNS.log("Configuring Reticulum instance for iOS...")
+                if self.config["connect_transport"]:
+                    RNS.log("Enabling Reticulum Transport")
+                    generated_config = self.config_template.replace("TRANSPORT_IS_ENABLED", "Yes")
+                else:
+                    RNS.log("Not enabling Reticulum Transport")
+                    generated_config = self.config_template.replace("TRANSPORT_IS_ENABLED", "No")
+
+                config_file = open(self.rns_configdir+"/config", "wb")
+                config_file.write(generated_config.encode("utf-8"))
+                config_file.close()
+
+            except Exception as e:
+                RNS.log("Error while configuring Reticulum instance for iOS: "+str(e), RNS.LOG_ERROR)
+
         else:
             pass
 
@@ -4021,6 +4051,95 @@ class SidebandCore():
             self.interface_rnode = None
             self.interface_rnode_adding = False
 
+    def __add_rnodeinterface_ios(self, delay=None):
+        """Add RNode interface on iOS using CoreBluetooth BLE.
+
+        Uses the standard RNodeInterface with BLEConnection monkey-patched
+        to IOSBLEConnection (done in main.py at startup).
+        iOS only supports BLE connections to RNode (no USB serial).
+        """
+        self.interface_rnode_adding = True
+        if delay:
+            time.sleep(delay)
+
+        try:
+            RNS.log("Adding RNode BLE Interface (iOS)...", RNS.LOG_DEBUG)
+
+            if self.config["connect_rnode_ifac_netname"] == "":
+                ifac_netname = None
+            else:
+                ifac_netname = self.config["connect_rnode_ifac_netname"]
+
+            if self.config["connect_rnode_ifac_passphrase"] == "":
+                ifac_netkey = None
+            else:
+                ifac_netkey = self.config["connect_rnode_ifac_passphrase"]
+
+            if ifac_netname is not None or ifac_netkey is not None:
+                ifac_size = 16
+            else:
+                ifac_size = None
+
+            atl_short = self.config.get("hw_rnode_atl_short", "") or None
+            atl_long = self.config.get("hw_rnode_atl_long", "") or None
+
+            bt_device_name = self.config.get("hw_rnode_bt_device", None)
+
+            interface_config = {
+                "name": "RNodeInterface",
+                "port": None,
+                "frequency": self.config["hw_rnode_frequency"],
+                "bandwidth": self.config["hw_rnode_bandwidth"],
+                "txpower": self.config["hw_rnode_tx_power"],
+                "spreadingfactor": self.config["hw_rnode_spreading_factor"],
+                "codingrate": self.config["hw_rnode_coding_rate"],
+                "flow_control": False,
+                "id_interval": self.config.get("hw_rnode_beaconinterval", None),
+                "id_callsign": self.config.get("hw_rnode_beacondata", None),
+                "st_alock": atl_short,
+                "lt_alock": atl_long,
+                "allow_bluetooth": False,
+                "target_device_name": None,
+                "force_ble": True,
+                "ble_name": bt_device_name,
+                "ble_addr": None,
+            }
+
+            rnodeinterface = RNS.Interfaces.RNodeInterface.RNodeInterface(
+                RNS.Transport, interface_config
+            )
+            rnodeinterface.OUT = True
+
+            if RNS.Reticulum.transport_enabled():
+                if_mode = Interface.Interface.MODE_FULL
+                ifmode_cfg = self.config.get("connect_ifmode_rnode", "full")
+                if ifmode_cfg == "gateway":
+                    if_mode = Interface.Interface.MODE_GATEWAY
+                elif ifmode_cfg == "access point":
+                    if_mode = Interface.Interface.MODE_ACCESS_POINT
+                elif ifmode_cfg == "roaming":
+                    if_mode = Interface.Interface.MODE_ROAMING
+                elif ifmode_cfg == "boundary":
+                    if_mode = Interface.Interface.MODE_BOUNDARY
+            else:
+                if_mode = None
+
+            self.reticulum._add_interface(
+                rnodeinterface, mode=if_mode,
+                ifac_netname=ifac_netname, ifac_netkey=ifac_netkey,
+                ifac_size=ifac_size
+            )
+            self.interface_rnode = rnodeinterface
+            self.interface_rnode_adding = False
+
+            RNS.log("iOS RNode BLE interface added successfully", RNS.LOG_DEBUG)
+
+        except Exception as e:
+            RNS.log("Error while adding iOS RNode Interface: " + str(e), RNS.LOG_ERROR)
+            RNS.trace_exception(e)
+            self.interface_rnode = None
+            self.interface_rnode_adding = False
+
     def _reticulum_log_debug(self, debug=False):
         self.log_verbose = debug
         if self.log_verbose:
@@ -4202,7 +4321,10 @@ class SidebandCore():
 
                 if self.config["connect_rnode"]:
                     self.setstate("init.loadingstate", "Starting RNode")
-                    self.__add_rnodeinterface()
+                    if hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+                        self.__add_rnodeinterface_ios()
+                    else:
+                        self.__add_rnodeinterface()
 
                 elif self.config["connect_serial"]:
                     self.setstate("init.loadingstate", "Starting Serial Interface")
@@ -4314,6 +4436,131 @@ class SidebandCore():
                     except Exception as e:
                         RNS.log("Error while adding Modem Interface. The contained exception was: "+str(e))
                         self.interface_modem = None
+
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            # iOS: programmatically add interfaces (like Android) because
+            # there is no user-editable RNS config file on iOS.
+            RNS.log("Running on iOS, adding interfaces programmatically")
+
+            self.interface_local  = None
+            self.interface_tcp    = None
+            self.interface_i2p    = None
+            self.interface_rnode  = None
+            self.interface_modem  = None
+            self.interface_serial = None
+
+            if self.config["connect_local"]:
+                self.setstate("init.loadingstate", "Discovering Topography")
+                self.__add_localinterface()
+
+            if self.config["connect_tcp"]:
+                self.setstate("init.loadingstate", "Connecting TCP Tunnel")
+                try:
+                    RNS.log("Adding TCP Interface...", RNS.LOG_DEBUG)
+
+                    if self.config["connect_tcp_host"] != "":
+                        tcp_host = self.config["connect_tcp_host"]
+                        tcp_port = int(self.config["connect_tcp_port"])
+
+                        if tcp_port > 0 and tcp_port <= 65536:
+                            if self.config["connect_tcp_ifac_netname"] == "":
+                                ifac_netname = None
+                            else:
+                                ifac_netname = self.config["connect_tcp_ifac_netname"]
+
+                            if self.config["connect_tcp_ifac_passphrase"] == "":
+                                ifac_netkey = None
+                            else:
+                                ifac_netkey = self.config["connect_tcp_ifac_passphrase"]
+
+                            if ifac_netname != None or ifac_netkey != None:
+                                ifac_size = 16
+                            else:
+                                ifac_size = None
+
+                            interface_config = {
+                                "name": "TCPClientInterface",
+                                "target_host": tcp_host,
+                                "target_port": tcp_port,
+                                "kiss_framing": False,
+                                "i2p_tunneled": False,
+                            }
+                            tcpinterface = RNS.Interfaces.TCPInterface.TCPClientInterface(RNS.Transport, interface_config)
+                            tcpinterface.OUT = True
+
+                            if RNS.Reticulum.transport_enabled():
+                                if_mode = Interface.Interface.MODE_FULL
+                                if self.config["connect_ifmode_tcp"] == "gateway":
+                                    if_mode = Interface.Interface.MODE_GATEWAY
+                                elif self.config["connect_ifmode_tcp"] == "access point":
+                                    if_mode = Interface.Interface.MODE_ACCESS_POINT
+                                elif self.config["connect_ifmode_tcp"] == "roaming":
+                                    if_mode = Interface.Interface.MODE_ROAMING
+                                elif self.config["connect_ifmode_tcp"] == "boundary":
+                                    if_mode = Interface.Interface.MODE_BOUNDARY
+                            else:
+                                if_mode = None
+
+                            self.reticulum._add_interface(tcpinterface, mode=if_mode, ifac_netname=ifac_netname, ifac_netkey=ifac_netkey, ifac_size=ifac_size)
+                            self.interface_tcp = tcpinterface
+
+                except Exception as e:
+                    RNS.log("Error while adding TCP Interface. The contained exception was: "+str(e))
+                    self.interface_tcp = None
+
+            if self.config["connect_i2p"]:
+                self.setstate("init.loadingstate", "Opening I2P Endpoints")
+                try:
+                    RNS.log("Adding I2P Interface...", RNS.LOG_DEBUG)
+                    if self.config["connect_i2p_b32"].endswith(".b32.i2p"):
+
+                        if self.config["connect_i2p_ifac_netname"] == "":
+                            ifac_netname = None
+                        else:
+                            ifac_netname = self.config["connect_i2p_ifac_netname"]
+
+                        if self.config["connect_i2p_ifac_passphrase"] == "":
+                            ifac_netkey = None
+                        else:
+                            ifac_netkey = self.config["connect_i2p_ifac_passphrase"]
+
+                        if ifac_netname != None or ifac_netkey != None:
+                            ifac_size = 16
+                        else:
+                            ifac_size = None
+
+                        interface_config = {
+                            "name": "I2PInterface",
+                            "storagepath": RNS.Reticulum.storagepath,
+                            "peers": [self.config["connect_i2p_b32"]],
+                            "connectable": False,
+                        }
+
+                        i2pinterface = RNS.Interfaces.I2PInterface.I2PInterface(RNS.Transport, interface_config)
+                        i2pinterface.OUT = True
+
+                        if RNS.Reticulum.transport_enabled():
+                            if_mode = Interface.Interface.MODE_FULL
+                            if self.config["connect_ifmode_i2p"] == "gateway":
+                                if_mode = Interface.Interface.MODE_GATEWAY
+                            elif self.config["connect_ifmode_i2p"] == "access point":
+                                if_mode = Interface.Interface.MODE_ACCESS_POINT
+                            elif self.config["connect_ifmode_i2p"] == "roaming":
+                                if_mode = Interface.Interface.MODE_ROAMING
+                            elif self.config["connect_ifmode_i2p"] == "boundary":
+                                if_mode = Interface.Interface.MODE_BOUNDARY
+                        else:
+                            if_mode = None
+
+                        self.reticulum._add_interface(i2pinterface, mode = if_mode, ifac_netname=ifac_netname, ifac_netkey=ifac_netkey, ifac_size=ifac_size)
+
+                        for si in RNS.Transport.interfaces:
+                            if type(si) == RNS.Interfaces.I2PInterface.I2PInterfacePeer:
+                                self.interface_i2p = si
+
+                except Exception as e:
+                    RNS.log("Error while adding I2P Interface. The contained exception was: "+str(e))
+                    self.interface_i2p = None
 
         RNS.log("Reticulum started, activating LXMF...")
         self.setstate("init.loadingstate", "Activating LXMF Router")
@@ -5320,6 +5567,53 @@ class SidebandCore():
     def incoming_call(self, remote_identity):
         display_name = self.voice_display_name(remote_identity.hash)
         self.setstate("voice.incoming_call", display_name)
+
+    def headless_sync(self, timeout=25):
+        """Run a minimal announce + propagation sync cycle without UI.
+
+        Designed for iOS BGProcessingTask which gives ~30s of execution.
+        This method blocks for at most `timeout` seconds.
+
+        Returns a dict with results:
+            {"announced": bool, "synced": bool, "new_messages": int}
+        """
+        result = {"announced": False, "synced": False, "new_messages": 0}
+
+        try:
+            # 1. Send an LXMF announce
+            if self.is_standalone and self.message_router is not None:
+                self.lxmf_announce()
+                result["announced"] = True
+                RNS.log("Headless sync: announce sent", RNS.LOG_DEBUG)
+        except Exception as e:
+            RNS.log("Headless sync: announce failed: "+str(e), RNS.LOG_ERROR)
+
+        try:
+            # 2. Request messages from propagation node
+            if self.message_router is not None and self.active_propagation_node is not None:
+                sync_started = self.request_lxmf_sync()
+                if sync_started:
+                    RNS.log("Headless sync: propagation sync requested", RNS.LOG_DEBUG)
+                    # Wait for sync to complete (or timeout)
+                    deadline = time.time() + (timeout - 5)  # leave 5s margin
+                    while time.time() < deadline:
+                        state = self.message_router.propagation_transfer_state
+                        if state == LXMF.LXMRouter.PR_IDLE:
+                            break
+                        if state >= LXMF.LXMRouter.PR_COMPLETE:
+                            if state == LXMF.LXMRouter.PR_COMPLETE:
+                                result["synced"] = True
+                                new_msgs = self.message_router.propagation_transfer_last_result
+                                result["new_messages"] = new_msgs if new_msgs else 0
+                                RNS.log("Headless sync: got "+str(result["new_messages"])+" new messages", RNS.LOG_DEBUG)
+                            break
+                        time.sleep(0.5)
+                else:
+                    RNS.log("Headless sync: sync not started (already in progress or no node)", RNS.LOG_DEBUG)
+        except Exception as e:
+            RNS.log("Headless sync: propagation sync failed: "+str(e), RNS.LOG_ERROR)
+
+        return result
 
 rns_config = """# This template is used to generate a
 # running configuration for Sideband's
