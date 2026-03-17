@@ -1,15 +1,19 @@
 """iOS Background Task Manager for Reticulum/Sideband.
 
-Uses pyobjus to register BGProcessingTask and BGAppRefreshTask with iOS
-BGTaskScheduler. This allows the app to periodically wake up and:
-  1. Send an RNS announce
-  2. Sync with LXMF propagation nodes for new messages
-  3. Post a local notification if new messages arrived
+Uses the native ObjC `bridge` singleton (registered in main.m during app launch)
+to manage BGProcessingTask and BGAppRefreshTask. The bridge handles all ObjC
+block callbacks natively; Python polls the bridge's properties to detect when
+a background task fires and runs headless_sync accordingly.
+
+Architecture:
+  main.m          →  bridge.sharedInstance().registerBackgroundTasks()  (at launch)
+  bridge.m        →  BGTaskScheduler handler sets syncTaskPending=YES
+  Python (this)   →  polls syncTaskPending, runs headless_sync, calls completeSyncTask
 
 Usage:
     from ios_background import IOSBackgroundManager
     bg_manager = IOSBackgroundManager(sideband_core)
-    bg_manager.register_tasks()   # Call once during app startup
+    bg_manager.start()            # Start polling for background task wakeups
     bg_manager.schedule_sync()    # Schedule next background sync
 """
 
@@ -17,8 +21,8 @@ import RNS
 import time
 import threading
 
-TASK_ID_SYNC = "net.reticulum.sideband.sync"
-TASK_ID_REFRESH = "net.reticulum.sideband.refresh"
+
+SYNC_POLL_INTERVAL = 0.5  # How often to check if a BGTask fired (seconds)
 
 
 class IOSBackgroundManager:
@@ -26,226 +30,160 @@ class IOSBackgroundManager:
 
     def __init__(self, sideband_core):
         self.sideband = sideband_core
-        self._registered = False
-        self._scheduler = None
-        self._notification_center = None
+        self._bridge = None
+        self._poll_thread = None
+        self._running = False
+        self._load_bridge()
 
-    def register_tasks(self):
-        """Register background task identifiers with BGTaskScheduler.
-
-        Must be called during application launch (before applicationDidFinishLaunching returns).
-        In kivy-ios, the Python main.py runs during this phase so timing is correct.
-        """
-        if self._registered:
-            return
-
+    def _load_bridge(self):
+        """Get the shared bridge singleton via pyobjus."""
         try:
-            from pyobjus import autoclass, objc_str
-            from pyobjus.dylib_manager import load_framework
+            from pyobjus import autoclass
+            Bridge = autoclass("bridge")
+            self._bridge = Bridge.sharedInstance()
 
-            load_framework("/System/Library/Frameworks/BackgroundTasks.framework")
-
-            BGTaskScheduler = autoclass("BGTaskScheduler")
-            self._scheduler = BGTaskScheduler.sharedScheduler()
-
-            # Register the processing task (for longer sync operations)
-            self._scheduler.registerForTaskWithIdentifier_usingQueue_launchHandler_(
-                objc_str(TASK_ID_SYNC),
-                None,  # None = main queue
-                self._handle_sync_task,
-            )
-
-            # Register the refresh task (for quick announce)
-            self._scheduler.registerForTaskWithIdentifier_usingQueue_launchHandler_(
-                objc_str(TASK_ID_REFRESH),
-                None,
-                self._handle_refresh_task,
-            )
-
-            self._registered = True
-            RNS.log("iOS background tasks registered", RNS.LOG_DEBUG)
+            if self._bridge.bgTasksRegistered:
+                RNS.log("iOS bridge: background tasks already registered (native)", RNS.LOG_DEBUG)
+            else:
+                RNS.log("iOS bridge: background tasks NOT registered — main.m may not have run registerBackgroundTasks", RNS.LOG_WARNING)
 
         except Exception as e:
-            RNS.log(f"Failed to register iOS background tasks: {e}", RNS.LOG_ERROR)
-            RNS.log("Background sync will not be available", RNS.LOG_WARNING)
+            RNS.log(f"Failed to load iOS bridge: {e}", RNS.LOG_ERROR)
+            self._bridge = None
+
+    @property
+    def available(self):
+        return self._bridge is not None and self._bridge.bgTasksRegistered
+
+    def start(self):
+        """Start the background task poll thread."""
+        if not self.available:
+            RNS.log("iOS background manager: bridge not available, not starting poll thread", RNS.LOG_WARNING)
+            return
+
+        if self._running:
+            return
+
+        self._running = True
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+        RNS.log("iOS background task poll thread started", RNS.LOG_DEBUG)
+
+    def stop(self):
+        self._running = False
 
     def schedule_sync(self, earliest_begin=15 * 60):
-        """Schedule a background processing task for announce + propagation sync.
-
-        Args:
-            earliest_begin: Minimum seconds from now before the task can run.
-                           Default 15 minutes (iOS minimum for processing tasks).
-        """
-        if not self._registered or self._scheduler is None:
-            RNS.log("Cannot schedule sync: background tasks not registered", RNS.LOG_WARNING)
+        """Schedule a background processing task for announce + propagation sync."""
+        if not self.available:
             return False
 
         try:
-            from pyobjus import autoclass, objc_str
-
-            BGProcessingTaskRequest = autoclass("BGProcessingTaskRequest")
-            request = BGProcessingTaskRequest.alloc().initWithIdentifier_(
-                objc_str(TASK_ID_SYNC)
-            )
-            request.setEarliestBeginDate_(
-                autoclass("NSDate").dateWithTimeIntervalSinceNow_(float(earliest_begin))
-            )
-            request.setRequiresNetworkConnectivity_(True)
-            request.setRequiresExternalPower_(False)
-
-            self._scheduler.submitTaskRequest_error_(request, None)
-            RNS.log(
-                f"iOS background sync scheduled (earliest in {earliest_begin}s)",
-                RNS.LOG_DEBUG,
-            )
-            return True
-
+            result = self._bridge.scheduleSyncTaskWithEarliestBegin_(float(earliest_begin))
+            if result:
+                RNS.log(f"iOS background sync scheduled (earliest in {earliest_begin}s)", RNS.LOG_DEBUG)
+            return bool(result)
         except Exception as e:
             RNS.log(f"Failed to schedule iOS background sync: {e}", RNS.LOG_ERROR)
             return False
 
     def schedule_refresh(self, earliest_begin=15 * 60):
-        """Schedule a background app refresh task for a quick announce.
-
-        Args:
-            earliest_begin: Minimum seconds from now before the task can run.
-        """
-        if not self._registered or self._scheduler is None:
+        """Schedule a background app refresh task for a quick announce."""
+        if not self.available:
             return False
 
         try:
-            from pyobjus import autoclass, objc_str
-
-            BGAppRefreshTaskRequest = autoclass("BGAppRefreshTaskRequest")
-            request = BGAppRefreshTaskRequest.alloc().initWithIdentifier_(
-                objc_str(TASK_ID_REFRESH)
-            )
-            request.setEarliestBeginDate_(
-                autoclass("NSDate").dateWithTimeIntervalSinceNow_(float(earliest_begin))
-            )
-
-            self._scheduler.submitTaskRequest_error_(request, None)
-            RNS.log(
-                f"iOS background refresh scheduled (earliest in {earliest_begin}s)",
-                RNS.LOG_DEBUG,
-            )
-            return True
-
+            result = self._bridge.scheduleRefreshTaskWithEarliestBegin_(float(earliest_begin))
+            if result:
+                RNS.log(f"iOS background refresh scheduled (earliest in {earliest_begin}s)", RNS.LOG_DEBUG)
+            return bool(result)
         except Exception as e:
             RNS.log(f"Failed to schedule iOS background refresh: {e}", RNS.LOG_ERROR)
             return False
 
-    def _handle_sync_task(self, task):
-        """Called by iOS when BGProcessingTask fires. Runs announce + propagation sync."""
-        RNS.log("iOS background sync task started", RNS.LOG_DEBUG)
-
-        def sync_work():
-            try:
-                result = self.sideband.headless_sync(timeout=25)
-                RNS.log(f"iOS background sync result: {result}", RNS.LOG_DEBUG)
-
-                if result.get("new_messages", 0) > 0:
-                    self._post_notification(
-                        "New Messages",
-                        f"Received {result['new_messages']} new message(s)",
-                    )
-
-                task.setTaskCompletedWithSuccess_(True)
-
-            except Exception as e:
-                RNS.log(f"iOS background sync failed: {e}", RNS.LOG_ERROR)
-                task.setTaskCompletedWithSuccess_(False)
-
-            # Schedule next sync
-            self.schedule_sync()
-
-        # Set expiration handler
-        task.setExpirationHandler_(lambda: task.setTaskCompletedWithSuccess_(False))
-
-        # Run sync in a thread so we don't block the main queue
-        thread = threading.Thread(target=sync_work, daemon=True)
-        thread.start()
-
-    def _handle_refresh_task(self, task):
-        """Called by iOS when BGAppRefreshTask fires. Sends a quick announce."""
-        RNS.log("iOS background refresh task started", RNS.LOG_DEBUG)
-
-        def refresh_work():
-            try:
-                if self.sideband.message_router is not None:
-                    self.sideband.lxmf_announce()
-                    RNS.log("iOS background refresh: announce sent", RNS.LOG_DEBUG)
-
-                task.setTaskCompletedWithSuccess_(True)
-
-            except Exception as e:
-                RNS.log(f"iOS background refresh failed: {e}", RNS.LOG_ERROR)
-                task.setTaskCompletedWithSuccess_(False)
-
-            # Schedule next refresh
-            self.schedule_refresh()
-
-        task.setExpirationHandler_(lambda: task.setTaskCompletedWithSuccess_(False))
-
-        thread = threading.Thread(target=refresh_work, daemon=True)
-        thread.start()
-
-    def _post_notification(self, title, body):
-        """Post a local iOS notification for new messages."""
-        try:
-            from pyobjus import autoclass, objc_str
-            from pyobjus.dylib_manager import load_framework
-
-            load_framework("/System/Library/Frameworks/UserNotifications.framework")
-
-            UNUserNotificationCenter = autoclass("UNUserNotificationCenter")
-            UNMutableNotificationContent = autoclass("UNMutableNotificationContent")
-            UNNotificationRequest = autoclass("UNNotificationRequest")
-            UNTimeIntervalNotificationTrigger = autoclass(
-                "UNTimeIntervalNotificationTrigger"
-            )
-            NSUUID = autoclass("NSUUID")
-
-            content = UNMutableNotificationContent.alloc().init()
-            content.setTitle_(objc_str(title))
-            content.setBody_(objc_str(body))
-            content.setSound_(
-                autoclass("UNNotificationSound").defaultSound()
-            )
-
-            trigger = UNTimeIntervalNotificationTrigger.triggerWithTimeInterval_repeats_(
-                1.0, False
-            )
-
-            request_id = NSUUID.UUID().UUIDString()
-            request = UNNotificationRequest.requestWithIdentifier_content_trigger_(
-                request_id, content, trigger
-            )
-
-            center = UNUserNotificationCenter.currentNotificationCenter()
-            center.addNotificationRequest_withCompletionHandler_(request, None)
-
-            RNS.log(f"iOS notification posted: {title}", RNS.LOG_DEBUG)
-
-        except Exception as e:
-            RNS.log(f"Failed to post iOS notification: {e}", RNS.LOG_ERROR)
-
     def request_notification_permission(self):
-        """Request permission to show local notifications. Call once on first run."""
+        """Request permission to show local notifications."""
+        if self._bridge is None:
+            return
+
         try:
-            from pyobjus import autoclass
-            from pyobjus.dylib_manager import load_framework
-
-            load_framework("/System/Library/Frameworks/UserNotifications.framework")
-
-            UNUserNotificationCenter = autoclass("UNUserNotificationCenter")
-            center = UNUserNotificationCenter.currentNotificationCenter()
-
-            # UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge
-            options = (1 << 0) | (1 << 1) | (1 << 2)
-            center.requestAuthorizationWithOptions_completionHandler_(options, None)
-
+            self._bridge.requestNotificationPermission()
             RNS.log("iOS notification permission requested", RNS.LOG_DEBUG)
-
         except Exception as e:
             RNS.log(f"Failed to request notification permission: {e}", RNS.LOG_ERROR)
+
+    def _poll_loop(self):
+        """Poll the native bridge for pending background tasks and handle them."""
+        while self._running:
+            try:
+                if self._bridge is not None:
+                    if self._bridge.syncTaskPending:
+                        self._handle_sync()
+
+                    if self._bridge.refreshTaskPending:
+                        self._handle_refresh()
+
+            except Exception as e:
+                RNS.log(f"iOS background poll error: {e}", RNS.LOG_ERROR)
+
+            time.sleep(SYNC_POLL_INTERVAL)
+
+    def _handle_sync(self):
+        """Handle a sync background task: announce + propagation sync."""
+        RNS.log("iOS background sync task detected, running headless sync", RNS.LOG_DEBUG)
+        success = False
+
+        try:
+            result = self.sideband.headless_sync(timeout=25)
+            RNS.log(f"iOS background sync result: {result}", RNS.LOG_DEBUG)
+            success = True
+
+            if result.get("new_messages", 0) > 0:
+                self._post_notification(
+                    "New Messages",
+                    f"Received {result['new_messages']} new message(s)",
+                )
+
+        except Exception as e:
+            RNS.log(f"iOS background sync failed: {e}", RNS.LOG_ERROR)
+
+        try:
+            self._bridge.completeSyncTask_(success)
+        except Exception as e:
+            RNS.log(f"Failed to complete sync task: {e}", RNS.LOG_ERROR)
+
+        # Schedule next sync
+        self.schedule_sync()
+
+    def _handle_refresh(self):
+        """Handle a refresh background task: quick announce."""
+        RNS.log("iOS background refresh task detected, sending announce", RNS.LOG_DEBUG)
+        success = False
+
+        try:
+            if self.sideband.message_router is not None:
+                self.sideband.lxmf_announce()
+                RNS.log("iOS background refresh: announce sent", RNS.LOG_DEBUG)
+                success = True
+
+        except Exception as e:
+            RNS.log(f"iOS background refresh failed: {e}", RNS.LOG_ERROR)
+
+        try:
+            self._bridge.completeRefreshTask_(success)
+        except Exception as e:
+            RNS.log(f"Failed to complete refresh task: {e}", RNS.LOG_ERROR)
+
+        # Schedule next refresh
+        self.schedule_refresh()
+
+    def _post_notification(self, title, body):
+        """Post a local iOS notification via the native bridge."""
+        if self._bridge is None:
+            return
+
+        try:
+            from pyobjus import objc_str
+            self._bridge.postNotificationWithTitle_body_(objc_str(title), objc_str(body))
+            RNS.log(f"iOS notification posted: {title}", RNS.LOG_DEBUG)
+        except Exception as e:
+            RNS.log(f"Failed to post iOS notification: {e}", RNS.LOG_ERROR)

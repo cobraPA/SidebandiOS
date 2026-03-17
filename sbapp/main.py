@@ -464,7 +464,7 @@ class SidebandApp(MDApp):
             try:
                 from ios_background import IOSBackgroundManager
                 self.ios_bg_manager = IOSBackgroundManager(self.sideband)
-                self.ios_bg_manager.register_tasks()
+                self.ios_bg_manager.start()
             except Exception as e:
                 RNS.log("Could not initialize iOS background tasks: "+str(e), RNS.LOG_ERROR)
                 self.ios_bg_manager = None
@@ -893,6 +893,12 @@ class SidebandApp(MDApp):
                 else:
                     RNS.log("Do not have notification permissions")
                     self.sideband.setpersistent("permissions.notifications", False)
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            if hasattr(self, "ios_bg_manager") and self.ios_bg_manager is not None and self.ios_bg_manager._bridge is not None:
+                granted = self.ios_bg_manager._bridge.notificationPermissionGranted
+                self.sideband.setpersistent("permissions.notifications", bool(granted))
+            else:
+                self.sideband.setpersistent("permissions.notifications", False)
         else:
             self.sideband.setpersistent("permissions.notifications", True)
 
@@ -904,7 +910,10 @@ class SidebandApp(MDApp):
             if not check_permission("android.permission.POST_NOTIFICATIONS"):
                 RNS.log("Requesting notification permission", RNS.LOG_DEBUG)
                 request_permissions(["android.permission.POST_NOTIFICATIONS"])
-            
+        elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+            if hasattr(self, "ios_bg_manager") and self.ios_bg_manager is not None:
+                self.ios_bg_manager.request_notification_permission()
+
         self.check_permissions()
 
     def request_microphone_permission(self):
@@ -3760,6 +3769,65 @@ class SidebandApp(MDApp):
                     self.connectivity_screen.ids.connectivity_rnode_ifmode.bind(focus=ifmode_validate)
                     self.connectivity_screen.ids.connectivity_modem_ifmode.bind(focus=ifmode_validate)
                     self.connectivity_screen.ids.connectivity_serial_ifmode.bind(focus=ifmode_validate)
+
+            elif hasattr(RNS.vendor.platformutils, "is_ios") and RNS.vendor.platformutils.is_ios():
+                info =  "Configure Sideband connectivity for this device. By default, Sideband will try to discover and connect to any available Reticulum networks via active WiFi interfaces.\n\n"
+                info += "You can also connect to a network via a remote Reticulum instance using TCP.\n\n"
+                info += "For changes to connectivity to take effect, you must shut down and restart Sideband.\n"
+                self.connectivity_screen.ids.connectivity_info.text = info
+
+                self.connectivity_screen.ids.connectivity_use_local.active = self.sideband.config["connect_local"]
+                con_collapse_local(collapse=not self.connectivity_screen.ids.connectivity_use_local.active)
+                self.connectivity_screen.ids.connectivity_local_groupid.text = self.sideband.config["connect_local_groupid"]
+                self.connectivity_screen.ids.connectivity_local_ifac_netname.text = self.sideband.config["connect_local_ifac_netname"]
+                self.connectivity_screen.ids.connectivity_local_ifac_passphrase.text = self.sideband.config["connect_local_ifac_passphrase"]
+
+                self.connectivity_screen.ids.connectivity_use_tcp.active = self.sideband.config["connect_tcp"]
+                con_collapse_tcp(collapse=not self.connectivity_screen.ids.connectivity_use_tcp.active)
+                self.connectivity_screen.ids.connectivity_tcp_host.text = self.sideband.config["connect_tcp_host"]
+                self.connectivity_screen.ids.connectivity_tcp_port.text = self.sideband.config["connect_tcp_port"]
+                self.connectivity_screen.ids.connectivity_tcp_ifac_netname.text = self.sideband.config["connect_tcp_ifac_netname"]
+                self.connectivity_screen.ids.connectivity_tcp_ifac_passphrase.text = self.sideband.config["connect_tcp_ifac_passphrase"]
+
+                self.connectivity_screen.ids.connectivity_use_local.bind(active=save_connectivity)
+                self.connectivity_screen.ids.connectivity_local_groupid.bind(focus=focus_save)
+                self.connectivity_screen.ids.connectivity_local_ifac_netname.bind(focus=focus_save)
+                self.connectivity_screen.ids.connectivity_local_ifac_passphrase.bind(focus=focus_save)
+
+                self.connectivity_screen.ids.connectivity_use_tcp.bind(active=save_connectivity)
+                self.connectivity_screen.ids.connectivity_tcp_host.bind(focus=focus_save)
+                self.connectivity_screen.ids.connectivity_tcp_port.bind(focus=focus_save)
+                self.connectivity_screen.ids.connectivity_tcp_ifac_netname.bind(focus=focus_save)
+                self.connectivity_screen.ids.connectivity_tcp_ifac_passphrase.bind(focus=focus_save)
+
+                self.connectivity_screen.ids.connectivity_local_ifmode.text = self.sideband.config["connect_ifmode_local"].capitalize()
+                self.connectivity_screen.ids.connectivity_tcp_ifmode.text = self.sideband.config["connect_ifmode_tcp"].capitalize()
+                self.connectivity_screen.ids.connectivity_local_ifmode.bind(focus=ifmode_validate)
+                self.connectivity_screen.ids.connectivity_tcp_ifmode.bind(focus=ifmode_validate)
+
+                # Hide settings not relevant on iOS
+                self.widget_hide(self.connectivity_screen.ids.connectivity_use_i2p)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_i2p_b32)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_i2p_ifac_netname)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_i2p_ifac_passphrase)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_i2p_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_rnode_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_rnode_ifac_netname)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_rnode_ifac_passphrase)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_use_rnode)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_modem_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_use_modem)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_modem_fields)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_serial_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_use_serial)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_serial_fields)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_shared_access)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_shared_access_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_shared_access_fields)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_transport_label)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_enable_transport)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_transport_info)
+                self.widget_hide(self.connectivity_screen.ids.connectivity_transport_fields)
 
             else:
                 info = ""
